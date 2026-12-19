@@ -499,6 +499,8 @@ let pollTimer=null;
 let lastRenderedAt='';
 let lastEnvSig='';
 let pollInFlight=false;
+let extraNote='';
+let lastExtraPromise=Promise.resolve();
 const sentUntil={};
 
 const gateEl=document.getElementById('auth-gate');
@@ -519,6 +521,7 @@ hdrTime.textContent='\u8acb\u5148'+A.LABELS.OPEN;
 
 function showLocked(errMsg){
   activeKey='';
+  extraNote='';
   lastRenderedAt='';
   lastEnvSig='';
   if(pollTimer){clearInterval(pollTimer);pollTimer=null;}
@@ -1053,21 +1056,35 @@ function renderQuotaFooter(q){
   listEl.querySelectorAll('.q-scroller').forEach((el,idx)=>{if(prevScrolls[idx])el.scrollLeft=prevScrolls[idx];});
 }
 
+function safeSection(label,fn){
+  try{fn();return true;}catch(e){
+    try{console.error('render '+label+' failed',e);}catch(_){}
+    return false;
+  }
+}
+
 function renderAll(d){
   state=d||state;
   if(state&&state.generated_at)lastRenderedAt=String(state.generated_at);
   const wList=Array.isArray(state.waiting)?state.waiting:[];
   const dList=Array.isArray(state.doing)?state.doing:[];
-  pruneHandled(wList.map(c=>c.card),dList.map(x=>'doing:'+x.id));
+  safeSection('prune',()=>pruneHandled(wList.map(c=>c.card),dList.map(x=>'doing:'+x.id)));
   if(hdrTime&&state.generated_at){
     hdrTime.textContent='更新 '+String(state.generated_at).slice(5,16);
   }
-  renderWaiting(wList);
-  renderDoing(dList);
-  renderDone(Array.isArray(state.done)?state.done:[]);
-  renderArtifacts(state.travel_plans,state.artifacts);
-  renderRules(state.rules);
-  renderQuotaFooter(state.quota_footer);
+  safeSection('waiting',()=>renderWaiting(wList));
+  safeSection('doing',()=>renderDoing(dList));
+  safeSection('done',()=>renderDone(Array.isArray(state.done)?state.done:[]));
+  safeSection('artifacts',()=>renderArtifacts(state.travel_plans,state.artifacts));
+  safeSection('rules',()=>renderRules(state.rules));
+  // 額度區（附加資料）：驗證不過或畫不出來，只在這一區標提示，工作卡照常
+  const qf=state.quota_footer;
+  if(qf!=null&&(typeof qf!=='object'||Array.isArray(qf))){
+    showQuotaHint('額度資料格式不正確，暫不顯示');
+  }else if(!safeSection('quota',()=>renderQuotaFooter(qf))){
+    showQuotaHint('額度區暫時無法顯示');
+  }
+  safeSection('extra-note',applyExtraNote);
 }
 
 async function postPanelReply(localPayload,onlinePayload){
@@ -1203,6 +1220,51 @@ function isTypingCardInput(){
   return Boolean(ae&&ae.id!=='auth-input'&&ae.classList&&ae.classList.contains('card-input'));
 }
 
+// 載入逾時保護：主資料（工作卡）與附加資料（額度）各自計時，卡住就放棄、不拖住整頁
+const MAIN_TIMEOUT_MS=Number(window.__teamopsMainTimeoutMs)||20000;
+const EXTRA_TIMEOUT_MS=Number(window.__teamopsExtraTimeoutMs)||10000;
+function fetchJsonTimeout(url,ms){
+  let timer=null;
+  const ctl=(typeof AbortController==='function')?new AbortController():null;
+  const guard=new Promise((_,rej)=>{timer=setTimeout(()=>{try{if(ctl)ctl.abort();}catch(_){}rej(new Error('TIMEOUT'));},ms);});
+  const job=(async()=>{
+    const opts={cache:'no-store'};
+    if(ctl)opts.signal=ctl.signal;
+    const r=await fetch(url,opts);
+    if(!r.ok)throw new Error('HTTP_'+r.status);
+    return await r.json();
+  })();
+  job.catch(()=>{});
+  return Promise.race([job,guard]).finally(()=>{clearTimeout(timer);});
+}
+
+// 附加資料（額度檔 numbers.enc.json）：逾時、讀取失敗、解密失敗都只回一句提示，絕不丟錯、不清已存的解鎖資料、不回解鎖畫面
+async function loadExtraNote(keyStr,ts){
+  try{
+    const nenv=await fetchJsonTimeout('numbers.enc.json?_='+ts,EXTRA_TIMEOUT_MS);
+    const nd=await A.decryptEnvelope(nenv,keyStr);
+    if(!nd||typeof nd!=='object')return '額度附加資料格式不正確，暫不顯示';
+    return '';
+  }catch(e){
+    return (e&&e.message==='TIMEOUT')?'額度附加資料讀取逾時，暫不顯示':'額度附加資料讀取或解密失敗，暫不顯示';
+  }
+}
+
+function applyExtraNote(){
+  if(!extraNote)return;
+  const listEl=document.getElementById('quota-list');
+  if(listEl&&String(listEl.innerHTML).indexOf('q-extra-note')<0){
+    listEl.innerHTML='<div class="q-note q-extra-note">'+E(extraNote)+'</div>'+listEl.innerHTML;
+  }
+}
+
+function showQuotaHint(msg){
+  const listEl=document.getElementById('quota-list');
+  const sumEl=document.getElementById('quota-sum');
+  if(sumEl)sumEl.textContent='額度：'+msg+'（點開看）';
+  if(listEl)listEl.innerHTML='<div class="q-note">'+E(msg)+'</div>';
+}
+
 async function tryUnlockWith(keyStr,persist,firstUnlock){
   if(!keyStr){
     showLocked(A.LABELS.BAD);
@@ -1210,24 +1272,15 @@ async function tryUnlockWith(keyStr,persist,firstUnlock){
   }
   const isFirst=Boolean(firstUnlock);
   const ts=Date.now();
-  const r=await fetch('panel-data.enc.json?_='+ts,{cache:'no-store'});
-  if(!r.ok)throw new Error('HTTP_'+r.status);
-  const env=await r.json();
+  // 主資料（工作卡）：讀取＋解密；只有這裡的解密錯誤才算解鎖失敗
+  const env=await fetchJsonTimeout('panel-data.enc.json?_='+ts,MAIN_TIMEOUT_MS);
   const envSig=(env&&env.salt&&env.iv)?(env.salt+':'+env.iv+':'+String(env.ct||'').length):'';
   if(!isFirst&&envSig&&envSig===lastEnvSig){
     return true;
   }
   const pd=await A.decryptEnvelope(env,keyStr);
-  if(isFirst){
-    try{
-      const rn=await fetch('numbers.enc.json?_='+ts,{cache:'no-store'});
-      if(rn.ok){
-        const nenv=await rn.json();
-        await A.decryptEnvelope(nenv,keyStr);
-      }
-    }catch(nerr){
-      if(nerr&&String(nerr.name||'')==='OperationError')throw nerr;
-    }
+  if(!pd||typeof pd!=='object'||Array.isArray(pd)){
+    throw new Error('BAD_PANEL_DATA');
   }
   activeKey=keyStr;
   if(persist){
@@ -1242,7 +1295,15 @@ async function tryUnlockWith(keyStr,persist,firstUnlock){
   if(!isFirst&&nextAt&&nextAt===lastRenderedAt){
     return true;
   }
+  // 主資料驗證通過就先顯示工作卡；額度附加資料另外載入，失敗只在額度區標提示
   renderAll(pd);
+  lastExtraPromise=loadExtraNote(keyStr,ts).then(note=>{
+    if(activeKey!==keyStr)return;
+    extraNote=note;
+    if(note){
+      try{renderQuotaFooter(state&&state.quota_footer);applyExtraNote();}catch(_){showQuotaHint(note);}
+    }
+  }).catch(()=>{});
   return true;
 }
 
